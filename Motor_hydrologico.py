@@ -183,10 +183,24 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
     if L_cauce < (1.4 * (A ** 0.6)):
         L_cauce = 1.4 * (A ** 0.6)
 
-    # Red hídrica
+    # Red hídrica: se extrae de todo el DEM pero se RECORTA a la cuenca.
+    # Sin recorte, los bordes/nodata/flats generan segmentos rectos espurios
+    # fuera de la cuenca y la longitud sería la de todo el DEM (igual en
+    # todas las alternativas), no la de esta cuenca.
     streams_total = grid.extract_river_network(fdir, acc > 2500)
-    lineas = [shape(f['geometry']) for f in streams_total['features']]
+    lineas = []
+    for f in streams_total['features']:
+        geom = shape(f['geometry'])
+        if not geom.intersects(poly):
+            continue
+        recorte = geom.intersection(poly)
+        partes = recorte.geoms if recorte.geom_type in ("MultiLineString", "GeometryCollection") else [recorte]
+        for parte in partes:
+            # Solo líneas y fuera segmentos muy cortos (ruido de borde)
+            if parte.geom_type == "LineString" and parte.length >= 25:
+                lineas.append(parte)
     long_red = sum([line.length for line in lineas]) / 1000.0
+    print(f"🌊 Red hídrica recortada a la cuenca: {len(lineas)} segmentos, {long_red:.2f} km")
 
     # Cotas
     z = np.asarray(dem, float)
