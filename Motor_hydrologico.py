@@ -7,10 +7,11 @@ import rasterio
 from rasterio.warp import calculate_default_transform, reproject, Resampling
 import geopandas as gpd
 from shapely.geometry import shape, Point
+from shapely.ops import unary_union
 from pysheds.grid import Grid
 from pyproj import Transformer
 
-def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada):
+def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
     print(f"\n--- INICIANDO PROCESO PARA: {os.path.basename(dem_in)} ---")
     
     # 1. VALIDACIÓN DEL DEM
@@ -70,6 +71,15 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada):
     print("🌊 Iniciando análisis hidrológico...")
     grid = Grid.from_raster(out_dem)
     dem = grid.read_raster(out_dem)
+    # Nodata: las celdas nodata (p. ej. 0 fuera del área del DEM) no son terreno;
+    # si se dejan, el relleno las trata como valles y contaminan la acumulación.
+    if dem.nodata is not None:
+        arr = np.asarray(dem, dtype=float)
+        n_nodata = int(np.sum(arr == dem.nodata))
+        if n_nodata:
+            print(f"🧹 Celdas nodata ({dem.nodata}): {n_nodata} ({100*n_nodata/arr.size:.0f}% del DEM). Se excluyen del análisis.")
+            # pysheds ya respeta el nodata del raster; solo se avisa, no se
+            # convierte a float/NaN porque eso rompe fill_depressions.
     dem = grid.fill_depressions(dem)
     dem = grid.resolve_flats(dem)
     fdir = grid.flowdir(dem)
@@ -86,21 +96,55 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada):
         print("   Verifica el EPSG de tus coordenadas o si ingresaste KMs en lugar de Metros.")
         return
 
-    k = 4
+    res_x = abs(grid.affine.a)
+    # Búsqueda por anillos crecientes: se usa el radio más pequeño que ya
+    # encuentra un cauce (acumulación >= 1000 celdas), para no saltar aguas
+    # abajo a un río mayor. radio_snap_m es el máximo permitido.
+    acc_arr = np.asarray(acc)
+    k_max = max(1, int(round(radio_snap_m / res_x)))
+    k = k_max
+    for radio in [25, 50, 75, 100, 125, 150, 200, 250, 300, 400, 500]:
+        if radio > radio_snap_m:
+            break
+        kk = max(1, int(round(radio / res_x)))
+        if acc_arr[max(0, r0-kk):r0+kk+1, max(0, c0-kk):c0+kk+1].max() >= 1000:
+            k = kk
+            break
+    print(f"🧲 Buscando el cauce en un radio de {k*res_x:.0f} m (máximo permitido: {radio_snap_m} m)...")
     r_ini, r_fin = max(0, r0-k), min(dem.shape[0], r0+k+1)
     c_ini, c_fin = max(0, c0-k), min(dem.shape[1], c0+k+1)
-    win = np.asarray(acc)[r_ini:r_fin, c_ini:c_fin]
+    win = acc_arr[r_ini:r_fin, c_ini:c_fin]
     
     # CONDICIONAL: Validar que la ventana no esté vacía
     if win.size == 0:
         print("❌ ERROR: Ventana de búsqueda vacía. El punto está en el borde exacto del DEM.")
         return
 
-    rr, cc = np.unravel_index(np.argmax(win), win.shape)
+    # Dentro del anillo, la celda de cauce (acc >= 1000) MÁS CERCANA al punto
+    # digitado, no la de mayor acumulación: así no se salta a un río mayor
+    # aguas abajo. Si ninguna alcanza 1000, se usa la de mayor acumulación.
+    cand = np.argwhere(win >= 1000)
+    if len(cand):
+        dists = np.hypot((cand[:, 0] + r_ini - r0) * res_x, (cand[:, 1] + c_ini - c0) * res_x)
+        rr, cc = cand[int(np.argmin(dists))]
+    else:
+        rr, cc = np.unravel_index(np.argmax(win), win.shape)
     rs, cs = r_ini + rr, c_ini + cc
     xs, ys = grid.affine * (cs + 0.5, rs + 0.5)
+    acc_punto = float(np.asarray(acc)[r0, c0])
+    acc_ajustado = float(np.asarray(acc)[rs, cs])
+    dist_snap = float(np.hypot(xs - x_punto, ys - y_punto))
+    print(f"📍 Punto digitado: ({x_punto:.0f}, {y_punto:.0f}) acumulación={acc_punto:.0f} celdas")
+    print(f"📍 Punto ajustado al cauce: ({xs:.0f}, {ys:.0f}) acumulación={acc_ajustado:.0f} celdas, desplazamiento={dist_snap:.0f} m")
+    if acc_ajustado < 100:
+        print("⚠️  ALERTA: la acumulación máxima cerca del punto es muy baja;")
+        print("   el punto probablemente NO está sobre un cauce. Revisa las coordenadas")
+        print(f"   o aumenta el radio de búsqueda (actual: {radio_snap_m} m).")
 
-    catch = grid.catchment(x=xs, y=ys, fdir=fdir, xytype="coordinate")
+    # snap='center' es clave: el valor por defecto de pysheds ('corner') desplaza
+    # el punto de salida a la esquina de la celda y la cuenca sale de la celda
+    # vecina (1-6 celdas en valles planos). Con 'center' cae en la celda ajustada.
+    catch = grid.catchment(x=xs, y=ys, fdir=fdir, xytype="coordinate", snap="center")
     m = np.asarray(catch).astype(bool)
 
     # 4. MORFOMETRÍA
@@ -110,7 +154,13 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada):
         print("❌ ERROR: No se pudo delimitar el polígono de la cuenca.")
         return
 
-    poly = max(polys, key=lambda p: p.area)
+    poly = unary_union(polys)
+    if not poly.is_valid:
+        poly = poly.buffer(0)
+    if poly.geom_type == "MultiPolygon":
+        con_punto = [g for g in poly.geoms if g.contains(Point(xs, ys)) or g.touches(Point(xs, ys))]
+        poly = con_punto[0] if con_punto else max(poly.geoms, key=lambda g: g.area)
+    print(f"🗺️  Cuenca delimitada: {int(m.sum())} celdas, área polígono={poly.area/1e6:.2f} km², contiene el punto ajustado: {poly.contains(Point(xs, ys)) or poly.touches(Point(xs, ys))}")
     A = poly.area / 1e6
     P = poly.length / 1e3
     Kc = 0.28 * P / np.sqrt(A) if A > 0 else 0
@@ -157,9 +207,21 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada):
 
     # 5. GUARDAR RESULTADOS
     gdf_cuenca = gpd.GeoDataFrame({"id": [1], "area_km2": [A]}, geometry=[poly], crs="EPSG:3116")
-    gdf_punto = gpd.GeoDataFrame({"id": [1]}, geometry=[Point(xs, ys)], crs="EPSG:3116")
+    gdf_punto = gpd.GeoDataFrame({"id": [1], "acumulacion": [acc_ajustado]}, geometry=[Point(xs, ys)], crs="EPSG:3116")
+    gdf_captacion = gpd.GeoDataFrame({"id": [1]}, geometry=[Point(x_punto, y_punto)], crs="EPSG:3116")
+    gdf_red = gpd.GeoDataFrame({"id": range(1, len(lineas) + 1)}, geometry=lineas, crs="EPSG:3116")
+    # Shapefile de la cuenca (.shp + .shx + .dbf + .prj)
+    gdf_cuenca.to_file(os.path.join(carpeta_salida, "cuenca.shp"), driver="ESRI Shapefile")
+    gdf_punto.to_file(os.path.join(carpeta_salida, "punto_ajustado.shp"), driver="ESRI Shapefile")
+    gdf_captacion.to_file(os.path.join(carpeta_salida, "punto_captacion.shp"), driver="ESRI Shapefile")
+    if len(gdf_red):
+        gdf_red.to_file(os.path.join(carpeta_salida, "red_hidrica.shp"), driver="ESRI Shapefile")
+    # GeoPackage con todas las capas
     gdf_cuenca.to_file(out_gpkg, layer="cuenca", driver="GPKG")
     gdf_punto.to_file(out_gpkg, layer="punto_ajustado", driver="GPKG")
+    gdf_captacion.to_file(out_gpkg, layer="punto_captacion", driver="GPKG")
+    if len(gdf_red):
+        gdf_red.to_file(out_gpkg, layer="red_hidrica", driver="GPKG")
 
     res = {
         "area_km2": round(A, 2),
@@ -173,7 +235,12 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada):
         "pendiente_media_cuenca_pct": round(pend_cuenca, 2),
         "indice_compacidad_kc": round(Kc, 2),
         "factor_forma_kf": round(Kf, 3),
-        "longitud_red_hidrica_km": round(long_red, 2)
+        "longitud_red_hidrica_km": round(long_red, 2),
+        "punto_captacion": [x_punto, y_punto],
+        "punto_ajustado": [round(xs, 1), round(ys, 1)],
+        "desplazamiento_snap_m": round(dist_snap, 1),
+        "acumulacion_celdas": int(acc_ajustado),
+        "celdas_cuenca": int(m.sum())
     }
     
     with open(out_json, "w", encoding="utf-8") as f:
@@ -188,7 +255,7 @@ if __name__ == "__main__":
     # CONDICIONAL: Verificar que se hayan pasado los argumentos necesarios
     if len(sys.argv) < 5:
         print("❌ ERROR: Faltan argumentos.")
-        print("Uso correcto: python motor_hidrologico.py <ruta_dem.tif> <x> <y> <epsg>")
+        print("Uso correcto: python Motor_hydrologico.py <ruta_dem.tif> <x> <y> <epsg> [radio_snap_m]")
         print("Ejemplo: python motor_hidrologico.py C:/ruta/al/DEM.tif 953240 987793 EPSG:3116")
         sys.exit(1)
     
@@ -203,4 +270,5 @@ if __name__ == "__main__":
         print("❌ ERROR: Las coordenadas X y Y deben ser valores numéricos válidos.")
         sys.exit(1)
 
-    procesar_cuenca(ruta_dem, x_val, y_val, epsg_val)
+    radio_val = float(sys.argv[5]) if len(sys.argv) > 5 else 150
+    procesar_cuenca(ruta_dem, x_val, y_val, epsg_val, radio_val)
