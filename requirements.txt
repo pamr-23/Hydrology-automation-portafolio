@@ -1,0 +1,9 @@
+# Dependencias del motor hidrológico y del lanzador interactivo.
+# Instalación manual:  python -m pip install -r requirements.txt
+numpy>=1.24
+rasterio>=1.3
+geopandas>=0.14
+shapely>=2.0
+pyproj>=3.6
+pysheds>=0.3.5
+matplotlib>=3.7
