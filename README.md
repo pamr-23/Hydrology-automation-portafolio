@@ -65,3 +65,63 @@ A folder `Resultados_<dem>/` next to the DEM containing:
   distance, so every delineation is auditable.
 
 *Souls can't be automated. Watershed delineation can.*
+
+## Modos nuevos: solo DEM, varias alternativas, coordenadas y mapa
+
+### Solo DEM (punto de captación opcional)
+
+Sin punto: cuenca completa hasta la salida natural del DEM (celda de
+máxima acumulación), red hídrica total del DEM y morfometría.
+
+```bash
+python Motor_hydrologico.py DEM.tif --solo-dem
+python Motor_hydrologico.py DEM.tif --solo-dem --epsg-salida EPSG:9377
+```
+
+Agrega `red_hidrica_total_dem.shp` (red de todo el DEM, aporte > 0,3 km²)
+además del paquete normal.
+
+### Varios puntos de captación (alternativas)
+
+Archivo CSV `puntos.csv` (o JSON con la misma estructura):
+
+```csv
+nombre,x,y,epsg
+P1,953240,987793,EPSG:3116
+A1,949825,984755,EPSG:3116
+A2a,949992,984470,EPSG:3116
+```
+
+```bash
+python Motor_hydrologico.py DEM.tif --puntos puntos.csv
+# o puntos repetidos en la línea de comandos:
+python Motor_hydrologico.py DEM.tif --punto P1,953240,987793,EPSG:3116 --punto A1,949825,984755,EPSG:3116
+```
+
+Genera un paquete por alternativa en `Resultados_<dem>/<nombre>/`, una
+tabla comparativa `comparativa_alternativas.csv` / `.json` (área,
+perímetro, cauce, Kc, Kf, cotas, red) y un `mapa_conjunto.png` con todas
+las cuencas.
+
+### Coordenadas: entrada en cualquier EPSG, salida configurable
+
+La entrada puede venir en cualquier sistema: `EPSG:3116` (MAGNA-SIRGAS),
+`EPSG:4326` (geográficas, x = longitud, y = latitud), `EPSG:9377`
+(origen nacional), `EPSG:32618` (UTM 18N), etc. El análisis interno
+siempre trabaja en EPSG:3116 (metros). Los shapes/GeoPackage salen en
+EPSG:3116 por defecto, o en el sistema que pidas:
+
+```bash
+python Motor_hydrologico.py DEM.tif -74.52307 4.43357 EPSG:4326
+python Motor_hydrologico.py DEM.tif 4831072 2048080 EPSG:9377 --epsg-salida EPSG:9377
+```
+
+El script avisa si las coordenadas parecen invertidas, en kilómetros o
+en un sistema distinto al declarado.
+
+### Mapa automático
+
+Cada corrida genera `mapa.png` en el paquete (y `mapa_conjunto.png` en
+modo lote): hillshade del DEM, cuenca(s) semitransparentes, red hídrica
+recortada, puntos etiquetados y leyenda con áreas, sin título.
+Desactivar con `--sin-mapa`. Requiere `matplotlib`.
