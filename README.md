@@ -125,3 +125,26 @@ Cada corrida genera `mapa.png` en el paquete (y `mapa_conjunto.png` en
 modo lote): hillshade del DEM, cuenca(s) semitransparentes, red hídrica
 recortada, puntos etiquetados y leyenda con áreas, sin título.
 Desactivar con `--sin-mapa`. Requiere `matplotlib`.
+
+## Lanzador interactivo (Windows, doble clic)
+
+Para no escribir comandos: deja juntos `Ejecutar_Delimitacion.bat`,
+`lanzador_interactivo.py` y `Motor_hydrologico.py` en la misma carpeta y
+haz **doble clic en `Ejecutar_Delimitacion.bat`**. El punto de captación
+es **opcional**. Flujo de preguntas:
+
+1. *Arrastra el archivo DEM (.tif) a esta ventana y presiona Enter.*
+2. *¿Tiene punto de captación? (s/n)*
+   - **n** → modo solo DEM: cuenca completa hasta la salida natural,
+     red hídrica total, morfometría y mapa.
+   - **s** → pide nombre de la alternativa (Enter = P1), coordenada
+     X (Este), coordenada Y (Norte) y EPSG (Enter = EPSG:3116; acepta
+     4326, 9377, etc.).
+3. *¿Otro punto de captación? (s/n)* — se repite para varias
+   alternativas; al final genera paquete por punto, tabla comparativa
+   y `mapa_conjunto.png`.
+
+Ningún error de digitación cierra el programa: vuelve a preguntar.
+Al terminar muestra la carpeta de resultados y la ruta del mapa.
+Requiere Python con `pysheds geopandas rasterio shapely pyproj matplotlib`.
+También corre en Linux/macOS: `python lanzador_interactivo.py`.
