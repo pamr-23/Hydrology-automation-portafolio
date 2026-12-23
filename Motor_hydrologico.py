@@ -6,12 +6,108 @@ if not hasattr(np, "in1d"): np.in1d = np.isin
 import rasterio
 from rasterio.warp import calculate_default_transform, reproject, Resampling
 import geopandas as gpd
-from shapely.geometry import shape, Point
+from shapely.geometry import shape, Point, LineString
 from shapely.ops import unary_union
 from pysheds.grid import Grid
 from pyproj import Transformer
 
-def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
+# Umbrales en ÁREA (km²), no en celdas: así el resultado no cambia cuando
+# se cambia de DEM (un umbral en celdas significa áreas distintas a 5 m,
+# 12,5 m o 30 m). La ficha técnica de referencia dibuja cauces con área
+# de aporte > 0,3 km².
+UMBRAL_RED_KM2 = 0.3      # red hídrica
+UMBRAL_CAUCE_KM2 = 0.15   # celda considerada cauce para el ajuste (snap)
+
+# Códigos D8 de pysheds y desplazamiento (fila, columna) de cada dirección
+D8 = {64: (-1, 0), 128: (-1, 1), 1: (0, 1), 2: (1, 1),
+      4: (1, 0), 8: (1, -1), 16: (0, -1), 32: (-1, -1)}
+
+def camino_flujo_mas_largo(fdir, acc, mascara_cuenca, res_x, res_y):
+    """Longitud real del cauce principal: camino de flujo más largo desde
+    la salida hasta la divisoria, siguiendo las direcciones D8 dentro de
+    la cuenca, con distancias reales (ortogonal y diagonal).
+
+    Se procesan las celdas de la cuenca en orden creciente de acumulación
+    (aguas arriba primero): la distancia aguas arriba de cada celda es el
+    máximo sobre sus vecinas que drenan hacia ella, más el paso.
+    Devuelve (longitud_m, (fila, columna) de la cabecera, distancias).
+    """
+    fdir = np.asarray(fdir)
+    acc = np.asarray(acc, dtype=float)
+    filas, cols = np.nonzero(mascara_cuenca)
+    orden = np.argsort(acc[filas, cols], kind="stable")
+    dist = np.zeros(fdir.shape, dtype=float)
+    paso_ort_x, paso_ort_y = res_x, res_y
+    paso_diag = float(np.hypot(res_x, res_y))
+    # Para cada vecina: desplazamiento desde la celda y código D8 que
+    # debe tener la vecina para drenar hacia la celda.
+    vecinas = [(-1, 0, 4, paso_ort_y), (-1, 1, 8, paso_diag),
+               (0, 1, 16, paso_ort_x), (1, 1, 32, paso_diag),
+               (1, 0, 64, paso_ort_y), (1, -1, 128, paso_diag),
+               (0, -1, 1, paso_ort_x), (-1, -1, 2, paso_diag)]
+    n_filas, n_cols = fdir.shape
+    for idx in orden:
+        r, c = int(filas[idx]), int(cols[idx])
+        mejor = 0.0
+        for dr, dc, codigo, paso in vecinas:
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < n_filas and 0 <= nc < n_cols \
+                    and mascara_cuenca[nr, nc] and fdir[nr, nc] == codigo:
+                cand = dist[nr, nc] + paso
+                if cand > mejor:
+                    mejor = cand
+        dist[r, c] = mejor
+    # La distancia acumulada es máxima en la SALIDA: esa es la longitud
+    # del cauce principal. La cabecera se encuentra remontando desde la
+    # salida, eligiendo siempre la vecina aguas arriba de mayor distancia.
+    i_max = int(np.argmax(dist[filas, cols]))
+    salida = (int(filas[i_max]), int(cols[i_max]))
+    longitud = float(dist[salida])
+    r, c = salida
+    while dist[r, c] > 0:
+        mejor_vecina, mejor_dist = None, -1.0
+        for dr, dc, codigo, paso in vecinas:
+            nr, nc = r + dr, c + dc
+            if 0 <= nr < n_filas and 0 <= nc < n_cols \
+                    and mascara_cuenca[nr, nc] and fdir[nr, nc] == codigo \
+                    and dist[nr, nc] > mejor_dist:
+                mejor_vecina, mejor_dist = (nr, nc), float(dist[nr, nc])
+        if mejor_vecina is None:
+            break
+        r, c = mejor_vecina
+    cabecera = (r, c)
+    return longitud, cabecera, dist
+
+def trazar_cauce(fdir, cabecera, salida, affine):
+    """Línea del cauce principal siguiendo D8 desde la cabecera a la salida."""
+    fdir = np.asarray(fdir)
+    puntos = []
+    r, c = cabecera
+    for _ in range(fdir.size):
+        puntos.append(affine * (c + 0.5, r + 0.5))
+        if (r, c) == salida:
+            break
+        paso = D8.get(int(fdir[r, c]))
+        if paso is None:
+            break
+        r, c = r + paso[0], c + paso[1]
+        if not (0 <= r < fdir.shape[0] and 0 <= c < fdir.shape[1]):
+            break
+    return LineString(puntos) if len(puntos) > 1 else None
+
+def comparar_referencia(res, referencia):
+    """Tabla de validación contra valores de referencia (ficha técnica).
+    referencia: dict con area_km2, perimetro_km, longitud_cauce_principal_km,
+    indice_compacidad_kc, factor_forma_kf (los que se tengan)."""
+    print("\n📏 VALIDACIÓN CONTRA REFERENCIA")
+    print(f"   {'Variable':<28}{'Calculado':>12}{'Referencia':>12}{'Dif. %':>9}")
+    for clave, ref in referencia.items():
+        if clave in res and ref:
+            dif = 100.0 * (res[clave] - ref) / ref
+            print(f"   {clave:<28}{res[clave]:>12.3f}{ref:>12.3f}{dif:>+8.1f}%")
+
+
+def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150, referencia=None):
     print(f"\n--- INICIANDO PROCESO PARA: {os.path.basename(dem_in)} ---")
     
     # 1. VALIDACIÓN DEL DEM
@@ -97,9 +193,16 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
         return
 
     res_x = abs(grid.affine.a)
+    res_y = abs(grid.affine.e)
+    area_celda_km2 = res_x * res_y / 1e6
+    umbral_cauce_celdas = UMBRAL_CAUCE_KM2 / area_celda_km2
+    umbral_red_celdas = UMBRAL_RED_KM2 / area_celda_km2
+    print(f"📐 Resolución DEM: {res_x:.1f} x {res_y:.1f} m; umbral cauce "
+          f"{UMBRAL_CAUCE_KM2} km² = {umbral_cauce_celdas:.0f} celdas; "
+          f"umbral red {UMBRAL_RED_KM2} km² = {umbral_red_celdas:.0f} celdas")
     # Búsqueda por anillos crecientes: se usa el radio más pequeño que ya
-    # encuentra un cauce (acumulación >= 1000 celdas), para no saltar aguas
-    # abajo a un río mayor. radio_snap_m es el máximo permitido.
+    # encuentra un cauce (área de aporte >= UMBRAL_CAUCE_KM2), para no
+    # saltar aguas abajo a un río mayor. radio_snap_m es el máximo permitido.
     acc_arr = np.asarray(acc)
     k_max = max(1, int(round(radio_snap_m / res_x)))
     k = k_max
@@ -107,7 +210,7 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
         if radio > radio_snap_m:
             break
         kk = max(1, int(round(radio / res_x)))
-        if acc_arr[max(0, r0-kk):r0+kk+1, max(0, c0-kk):c0+kk+1].max() >= 1000:
+        if acc_arr[max(0, r0-kk):r0+kk+1, max(0, c0-kk):c0+kk+1].max() >= umbral_cauce_celdas:
             k = kk
             break
     print(f"🧲 Buscando el cauce en un radio de {k*res_x:.0f} m (máximo permitido: {radio_snap_m} m)...")
@@ -120,10 +223,11 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
         print("❌ ERROR: Ventana de búsqueda vacía. El punto está en el borde exacto del DEM.")
         return
 
-    # Dentro del anillo, la celda de cauce (acc >= 1000) MÁS CERCANA al punto
-    # digitado, no la de mayor acumulación: así no se salta a un río mayor
-    # aguas abajo. Si ninguna alcanza 1000, se usa la de mayor acumulación.
-    cand = np.argwhere(win >= 1000)
+    # Dentro del anillo, la celda de cauce (área de aporte >= umbral) MÁS
+    # CERCANA al punto digitado, no la de mayor acumulación: así no se salta
+    # a un río mayor aguas abajo. Si ninguna alcanza el umbral, se usa la
+    # de mayor acumulación.
+    cand = np.argwhere(win >= umbral_cauce_celdas)
     if len(cand):
         dists = np.hypot((cand[:, 0] + r_ini - r0) * res_x, (cand[:, 1] + c_ini - c0) * res_x)
         rr, cc = cand[int(np.argmin(dists))]
@@ -162,32 +266,33 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
         poly = con_punto[0] if con_punto else max(poly.geoms, key=lambda g: g.area)
     print(f"🗺️  Cuenca delimitada: {int(m.sum())} celdas, área polígono={poly.area/1e6:.2f} km², contiene el punto ajustado: {poly.contains(Point(xs, ys)) or poly.touches(Point(xs, ys))}")
     A = poly.area / 1e6
-    P = poly.length / 1e3
+    P_crudo = poly.length / 1e3
+    # Perímetro suavizado: el polígono de píxeles tiene "dientes" que
+    # inflan el perímetro según la resolución del DEM. Simplificar con
+    # tolerancia de ~0,75 celdas acerca el perímetro al de una delimitación
+    # cartográfica (ficha técnica) y lo hace comparable entre DEMs.
+    poly_suave = poly.simplify(0.75 * res_x, preserve_topology=True)
+    if poly_suave.geom_type == "MultiPolygon":
+        poly_suave = max(poly_suave.geoms, key=lambda g: g.area)
+    P = poly_suave.length / 1e3
     Kc = 0.28 * P / np.sqrt(A) if A > 0 else 0
+    print(f"📐 Perímetro crudo={P_crudo:.2f} km, suavizado={P:.2f} km (Kc con el suavizado)")
 
-    # Cauce principal
-    streams = grid.extract_river_network(fdir, acc > 1000)
-    max_len = 0
-    for f in streams['features']:
-        geom = shape(f['geometry'])
-        if geom.distance(Point(xs, ys)) < 100:
-            if geom.length > max_len:
-                max_len = geom.length
-    if max_len == 0:
-        for f in streams['features']:
-            geom = shape(f['geometry'])
-            if geom.intersects(poly):
-                if geom.length > max_len:
-                    max_len = geom.length
-    L_cauce = max_len / 1000.0
-    if L_cauce < (1.4 * (A ** 0.6)):
-        L_cauce = 1.4 * (A ** 0.6)
+    # Cauce principal: longitud MEDIDA como camino de flujo más largo
+    # desde la salida hasta la divisoria (sin piso empírico). La estimación
+    # clásica 1,4*A^0,6 se guarda solo como referencia en el JSON.
+    L_cauce_m, cabecera, _dist = camino_flujo_mas_largo(fdir, acc, m, res_x, res_y)
+    L_cauce = L_cauce_m / 1000.0
+    L_estimada = 1.4 * (A ** 0.6)
+    linea_cauce = trazar_cauce(fdir, cabecera, (rs, cs), grid.affine)
+    print(f"🌊 Cauce principal medido (camino de flujo más largo): {L_cauce:.2f} km "
+          f"(estimación 1,4*A^0,6 de referencia: {L_estimada:.2f} km)")
 
     # Red hídrica: se extrae de todo el DEM pero se RECORTA a la cuenca.
     # Sin recorte, los bordes/nodata/flats generan segmentos rectos espurios
     # fuera de la cuenca y la longitud sería la de todo el DEM (igual en
     # todas las alternativas), no la de esta cuenca.
-    streams_total = grid.extract_river_network(fdir, acc > 2500)
+    streams_total = grid.extract_river_network(fdir, acc > umbral_red_celdas)
     lineas = []
     for f in streams_total['features']:
         geom = shape(f['geometry'])
@@ -200,7 +305,7 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
             if parte.geom_type == "LineString" and parte.length >= 25:
                 lineas.append(parte)
     long_red = sum([line.length for line in lineas]) / 1000.0
-    print(f"🌊 Red hídrica recortada a la cuenca: {len(lineas)} segmentos, {long_red:.2f} km")
+    print(f"🌊 Red hídrica (aporte > {UMBRAL_RED_KM2} km²) recortada a la cuenca: {len(lineas)} segmentos, {long_red:.2f} km")
 
     # Cotas
     z = np.asarray(dem, float)
@@ -210,8 +315,10 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
     cota_min = np.nanmin(zc)
     cota_media = np.nanmean(zc)
 
-    # Cálculos derivados
-    desnivel_H = cota_max - cota_salida
+    # Cálculos derivados: el desnivel del cauce se mide entre su cabecera
+    # real y la salida, no contra la cota máxima de la cuenca.
+    cota_inicio_cauce = float(z[cabecera])
+    desnivel_H = cota_inicio_cauce - cota_salida
     pend_cauce = (desnivel_H / (L_cauce * 1000)) * 100 if L_cauce > 0 else 0
     Kf = A / (L_cauce ** 2) if L_cauce > 0 else 0
 
@@ -224,23 +331,32 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
     gdf_punto = gpd.GeoDataFrame({"id": [1], "acumulacion": [acc_ajustado]}, geometry=[Point(xs, ys)], crs="EPSG:3116")
     gdf_captacion = gpd.GeoDataFrame({"id": [1]}, geometry=[Point(x_punto, y_punto)], crs="EPSG:3116")
     gdf_red = gpd.GeoDataFrame({"id": range(1, len(lineas) + 1)}, geometry=lineas, crs="EPSG:3116")
+    gdf_cauce = gpd.GeoDataFrame({"id": [1], "long_km": [round(L_cauce, 2)]},
+                                 geometry=[linea_cauce], crs="EPSG:3116") if linea_cauce else None
     # Shapefile de la cuenca (.shp + .shx + .dbf + .prj)
     gdf_cuenca.to_file(os.path.join(carpeta_salida, "cuenca.shp"), driver="ESRI Shapefile")
     gdf_punto.to_file(os.path.join(carpeta_salida, "punto_ajustado.shp"), driver="ESRI Shapefile")
     gdf_captacion.to_file(os.path.join(carpeta_salida, "punto_captacion.shp"), driver="ESRI Shapefile")
     if len(gdf_red):
         gdf_red.to_file(os.path.join(carpeta_salida, "red_hidrica.shp"), driver="ESRI Shapefile")
+    if gdf_cauce is not None:
+        gdf_cauce.to_file(os.path.join(carpeta_salida, "cauce_principal.shp"), driver="ESRI Shapefile")
     # GeoPackage con todas las capas
     gdf_cuenca.to_file(out_gpkg, layer="cuenca", driver="GPKG")
     gdf_punto.to_file(out_gpkg, layer="punto_ajustado", driver="GPKG")
     gdf_captacion.to_file(out_gpkg, layer="punto_captacion", driver="GPKG")
     if len(gdf_red):
         gdf_red.to_file(out_gpkg, layer="red_hidrica", driver="GPKG")
+    if gdf_cauce is not None:
+        gdf_cauce.to_file(out_gpkg, layer="cauce_principal", driver="GPKG")
 
     res = {
         "area_km2": round(A, 2),
         "perimetro_km": round(P, 2),
+        "perimetro_crudo_km": round(P_crudo, 2),
         "longitud_cauce_principal_km": round(L_cauce, 2),
+        "longitud_cauce_estimada_km": round(L_estimada, 2),
+        "cota_inicio_cauce_m": round(cota_inicio_cauce, 2),
         "cota_maxima_m": round(cota_max, 2),
         "cota_salida_m": round(cota_salida, 2),
         "cota_media_m": round(cota_media, 2),
@@ -254,7 +370,9 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
         "punto_ajustado": [round(xs, 1), round(ys, 1)],
         "desplazamiento_snap_m": round(dist_snap, 1),
         "acumulacion_celdas": int(acc_ajustado),
-        "celdas_cuenca": int(m.sum())
+        "celdas_cuenca": int(m.sum()),
+        "resolucion_dem_m": round(res_x, 2),
+        "umbral_red_km2": UMBRAL_RED_KM2
     }
     
     with open(out_json, "w", encoding="utf-8") as f:
@@ -264,12 +382,15 @@ def procesar_cuenca(dem_in, x_punto, y_punto, epsg_entrada, radio_snap_m=150):
     for k, v in res.items():
         print(f"   - {k}: {v}")
     print(f"\n📁 Resultados guardados en: {carpeta_salida}")
+    if referencia:
+        comparar_referencia(res, referencia)
+    return res
 
 if __name__ == "__main__":
     # CONDICIONAL: Verificar que se hayan pasado los argumentos necesarios
     if len(sys.argv) < 5:
         print("❌ ERROR: Faltan argumentos.")
-        print("Uso correcto: python Motor_hydrologico.py <ruta_dem.tif> <x> <y> <epsg> [radio_snap_m]")
+        print("Uso correcto: python Motor_hydrologico.py <ruta_dem.tif> <x> <y> <epsg> [radio_snap_m] [ref_area,ref_perim,ref_cauce,ref_kc,ref_kf]")
         print("Ejemplo: python motor_hidrologico.py C:/ruta/al/DEM.tif 953240 987793 EPSG:3116")
         sys.exit(1)
     
@@ -285,4 +406,10 @@ if __name__ == "__main__":
         sys.exit(1)
 
     radio_val = float(sys.argv[5]) if len(sys.argv) > 5 else 150
-    procesar_cuenca(ruta_dem, x_val, y_val, epsg_val, radio_val)
+    referencia = None
+    if len(sys.argv) > 6:
+        claves = ["area_km2", "perimetro_km", "longitud_cauce_principal_km",
+                  "indice_compacidad_kc", "factor_forma_kf"]
+        valores = [float(v) for v in sys.argv[6].split(",")]
+        referencia = dict(zip(claves, valores))
+    procesar_cuenca(ruta_dem, x_val, y_val, epsg_val, radio_val, referencia)
