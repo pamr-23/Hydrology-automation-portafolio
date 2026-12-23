@@ -19,12 +19,93 @@ Al final corre el motor (Motor_hydrologico.py, en esta misma carpeta) y
 muestra dónde quedaron los resultados y el mapa. Ningún error de
 digitación cierra el programa: se vuelve a preguntar.
 """
+import importlib
 import importlib.util
 import os
 import re
+import subprocess
 import sys
 
 CARPETA = os.path.dirname(os.path.abspath(__file__))
+
+# Librerías que necesita el motor: módulo importable -> paquete pip.
+DEPENDENCIAS = {
+    "numpy": "numpy>=1.24",
+    "rasterio": "rasterio>=1.3",
+    "geopandas": "geopandas>=0.14",
+    "shapely": "shapely>=2.0",
+    "pyproj": "pyproj>=3.6",
+    "pysheds": "pysheds>=0.3.5",
+    "matplotlib": "matplotlib>=3.7",
+}
+
+
+def dependencias_faltantes():
+    """Lista de paquetes pip cuyas librerías no están en este Python."""
+    faltantes = []
+    for modulo, paquete in DEPENDENCIAS.items():
+        try:
+            encontrado = importlib.util.find_spec(modulo) is not None
+        except (ImportError, ValueError):
+            encontrado = False
+        if not encontrado:
+            faltantes.append(paquete)
+    return faltantes
+
+
+def comando_manual():
+    req = os.path.join(CARPETA, "requirements.txt")
+    if os.path.isfile(req):
+        return f'"{sys.executable}" -m pip install -r "{req}"'
+    paquetes = " ".join(DEPENDENCIAS.values())
+    return f'"{sys.executable}" -m pip install {paquetes}'
+
+
+def instalar_dependencias(faltantes):
+    """Instala con el pip de ESTE Python. True si al final están todas."""
+    req = os.path.join(CARPETA, "requirements.txt")
+    if os.path.isfile(req):
+        cmd = [sys.executable, "-m", "pip", "install", "-r", req]
+    else:
+        cmd = [sys.executable, "-m", "pip", "install"] + faltantes
+    print("\n   Instalando librerías (puede tardar unos minutos, "
+          "solo es la primera vez)...")
+    print("   " + " ".join(cmd) + "\n")
+    try:
+        resultado = subprocess.run(cmd)
+    except OSError as e:
+        print(f"❌ No pude ejecutar pip: {e}")
+        return False
+    if resultado.returncode != 0:
+        print("\n❌ La instalación no terminó bien.")
+        return False
+    importlib.invalidate_caches()
+    return not dependencias_faltantes()
+
+
+def verificar_dependencias():
+    """Antes de importar el motor: si faltan librerías, ofrece
+    instalarlas. True si se puede continuar."""
+    faltantes = dependencias_faltantes()
+    if not faltantes:
+        return True
+    print("⚠️  A este Python le faltan librerías para correr el motor:")
+    for paquete in faltantes:
+        print(f"     - {paquete}")
+    print("   Es normal la primera vez: se instalan una sola vez.")
+    if preguntar_si_no("\n¿Las instalo automáticamente ahora? (s/n): "):
+        if instalar_dependencias(faltantes):
+            print("✅ Librerías instaladas. Seguimos.\n")
+            return True
+        print("   Inténtalo manualmente abriendo una ventana de comandos "
+              "(cmd) y pegando:")
+    else:
+        print("\n   Sin las librerías el motor no puede correr.")
+        print("   Para instalarlas manualmente, abre una ventana de "
+              "comandos (cmd) y pega:")
+    print(f"\n   {comando_manual()}\n")
+    print("   Luego vuelve a hacer doble clic en Ejecutar_Delimitacion.bat.")
+    return False
 
 
 def cargar_motor():
@@ -41,7 +122,14 @@ def cargar_motor():
     ruta = os.path.join(CARPETA, sorted(candidatos)[0])
     spec = importlib.util.spec_from_file_location("motor_hydrologico", ruta)
     motor = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(motor)
+    try:
+        spec.loader.exec_module(motor)
+    except ModuleNotFoundError as e:
+        print(f"❌ Falta la librería «{e.name}» en este Python.")
+        print("   Instálala abriendo una ventana de comandos (cmd) y pegando:")
+        print(f"\n   {comando_manual()}\n")
+        print("   Luego vuelve a hacer doble clic en Ejecutar_Delimitacion.bat.")
+        return None
     return motor
 
 
@@ -136,6 +224,8 @@ def main():
     print("=" * 62)
     print("\nPor favor, sigue las instrucciones en pantalla.\n")
 
+    if not verificar_dependencias():
+        return 1
     motor = cargar_motor()
     if motor is None:
         return 1
