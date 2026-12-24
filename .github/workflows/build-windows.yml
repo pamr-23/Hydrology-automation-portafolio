@@ -1,0 +1,54 @@
+name: Construir app Windows (.exe)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "app_cuencas.py"
+      - "Motor_hydrologico.py"
+      - "requirements.txt"
+      - ".github/workflows/build-windows.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar dependencias
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m pip install pyinstaller
+
+      # onedir (carpeta) en vez de onefile: con GDAL/PROJ de rasterio,
+      # geopandas y pyproj, onefile es frágil y lento al abrir (descomprime
+      # ~500 MB en cada arranque). onedir arranca rápido y es más fiable;
+      # se entrega como .zip y el usuario abre DelimitarCuencas.exe.
+      - name: Empaquetar con PyInstaller
+        run: >
+          python -m PyInstaller --noconfirm --windowed
+          --name DelimitarCuencas
+          --collect-all rasterio
+          --collect-all geopandas
+          --collect-all pyproj
+          --collect-all pysheds
+          --collect-all shapely
+          --hidden-import Motor_hydrologico
+          app_cuencas.py
+
+      - name: Comprimir la app
+        shell: pwsh
+        run: Compress-Archive -Path dist/DelimitarCuencas -DestinationPath DelimitarCuencas-Windows.zip
+
+      - name: Subir artefacto descargable
+        uses: actions/upload-artifact@v4
+        with:
+          name: DelimitarCuencas-Windows
+          path: DelimitarCuencas-Windows.zip
+          retention-days: 90
