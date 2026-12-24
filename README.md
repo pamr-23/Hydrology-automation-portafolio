@@ -148,3 +148,30 @@ Ningún error de digitación cierra el programa: vuelve a preguntar.
 Al terminar muestra la carpeta de resultados y la ruta del mapa.
 Requiere Python con `pysheds geopandas rasterio shapely pyproj matplotlib`.
 También corre en Linux/macOS: `python lanzador_interactivo.py`.
+
+## App de escritorio para Windows (.exe) — sin instalar nada
+
+La forma más fácil para el usuario final: **no necesita Python ni
+librerías**, todo va dentro de la app.
+
+**Descarga:** pestaña **Actions** del repo → última corrida de
+«Construir app Windows (.exe)» → artefacto
+**DelimitarCuencas-Windows** → descargar el `.zip`, descomprimir y
+abrir **`DelimitarCuencas.exe`** dentro de la carpeta.
+
+> ⚠️ La primera vez Windows puede mostrar la advertencia azul de
+> SmartScreen («Windows protegió tu PC») porque la app no está firmada.
+> Dale **«Más información» → «Ejecutar de todas formas»**. Solo pasa
+> la primera vez.
+
+La app pesa aprox. 300–600 MB descomprimida (lleva GDAL/PROJ y las
+librerías geoespaciales adentro; es normal en herramientas GIS).
+Se entrega como carpeta (onedir) y no como un solo archivo porque
+con GDAL/PROJ el archivo único es frágil y tarda en abrir.
+
+En la ventana: elige el DEM con **Examinar…**, deja marcada o
+desmarca **«Tiene punto de captación»** (es opcional), agrega los
+puntos que necesites (nombre, X, Y, EPSG 3116/4326/9377/32618),
+presiona **Delimitar cuenca** y al final abre la carpeta de
+resultados o el mapa con un botón. Todo corre en tu computador:
+ningún dato sale a internet.
