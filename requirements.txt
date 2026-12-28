@@ -7,3 +7,4 @@ shapely>=2.0
 pyproj>=3.6
 pysheds>=0.3.5
 matplotlib>=3.7
+pyogrio>=0.7  # requerido por geopandas.to_file (shapefiles/GPKG, trae GDAL)
