@@ -92,7 +92,7 @@ def main():
     from tkinter import ttk, filedialog, messagebox
 
     raiz = tk.Tk()
-    raiz.title("Delimitación de cuencas y morfometría")
+    raiz.title("Delimitación de cuencas y morfometría — v2026-12-28 (shapefiles corregidos)")
     raiz.geometry("780x640")
     raiz.minsize(680, 560)
 
