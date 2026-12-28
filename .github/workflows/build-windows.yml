@@ -36,11 +36,20 @@ jobs:
           --name DelimitarCuencas
           --collect-all rasterio
           --collect-all geopandas
+          --collect-all pyogrio
           --collect-all pyproj
           --collect-all pysheds
           --collect-all shapely
           --hidden-import Motor_hydrologico
           app_cuencas.py
+
+      - name: Verificar GDAL/pyogrio dentro del paquete
+        shell: pwsh
+        run: |
+          python -c "import pyogrio; print('pyogrio', pyogrio.__version__, pyogrio.__gdal_version__)"
+          $dlls = Get-ChildItem -Recurse dist/DelimitarCuencas -Filter "*gdal*.dll"
+          if (-not $dlls) { throw "No se encontro la DLL de GDAL en el paquete" }
+          $dlls | ForEach-Object { Write-Host "GDAL DLL:" $_.FullName }
 
       - name: Comprimir la app
         shell: pwsh
